@@ -1,0 +1,464 @@
+import tkinter as tk
+from tkinter import ttk
+import cv2
+import threading
+import time
+import pystray
+from pystray import MenuItem as item
+from PIL import Image, ImageDraw, ImageTk
+import matplotlib
+matplotlib.use("TkAgg")
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
+from matplotlib.ticker import MultipleLocator
+from collections import deque
+
+LOW_RATE = 10
+HIGH_RATE = 30
+MIN_SECONDS_FOR_WARNING = 20
+WARNING_COOLDOWN = 60
+
+class BlinkApp:
+    def __init__(self, window):
+        self.window = window
+        window.title("Счетчик морганий")
+        window.protocol('WM_DELETE_WINDOW', self.quit_app)
+
+        w, h = 900, 900
+        sw = window.winfo_screenwidth()
+        sh = window.winfo_screenheight()
+        x = (sw - w) // 2
+        y = (sh - h) // 2
+        window.geometry(f"{w}x{h}+{x}+{y}")
+        self.setup_styles()
+
+        self.cap = None
+        self.running = False
+        self.blinks = 0
+        self.start_time = 0
+        self.closed_frames = 0
+        self.blinking_now = False
+        self.last_warning = ""
+        self.last_warning_time = 0
+        self.active_popup = None
+
+        self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+
+        self.blink_times = deque() 
+        self.plot_times = deque(maxlen=3600) 
+        self.plot_freqs = deque(maxlen=3600) 
+
+        self.auto_scroll = True
+        self.drag_start_x = None
+        self.xlim_start = None
+
+        self.make_gui()
+        self.load_cascades()
+
+        self.tray_icon = None
+        self.create_tray()
+        
+        self.start()
+        self.update_graph()
+
+    def setup_styles(self):
+        style = ttk.Style()
+        style.theme_use('clam')
+        style.configure('Title.TLabel', font=('Segoe UI', 14, 'bold'), foreground='#2c3e50')
+        style.configure('Primary.TButton', font=('Segoe UI', 10), padding=8)
+        style.map('Primary.TButton', background=[('pressed', '#2980b9'), ('active', '#3498db')])
+
+    def make_gui(self):
+        main = ttk.Frame(self.window, padding="10")
+        main.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(main, text="Счетчик морганий", style='Title.TLabel').pack(anchor='w', pady=(0, 4))
+
+        top_frame = ttk.Frame(main)
+        top_frame.pack(fill=tk.X, pady=(0, 8))
+
+        btn_box = ttk.Frame(top_frame)
+        btn_box.pack(side=tk.LEFT)
+
+        self.btn_start = ttk.Button(btn_box, text="Старт", style='Primary.TButton', command=self.start, state='disabled')
+        self.btn_start.pack(side=tk.LEFT, padx=(0, 4))
+        
+        self.btn_stop = ttk.Button(btn_box, text="Стоп", style='Primary.TButton', command=self.stop)
+        self.btn_stop.pack(side=tk.LEFT, padx=4)
+
+        ttk.Button(btn_box, text="Сброс", style='Primary.TButton', command=self.reset).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btn_box, text="Свернуть", style='Primary.TButton', command=self.hide_window).pack(side=tk.LEFT, padx=4)
+
+        stats = ttk.Frame(top_frame)
+        stats.pack(side=tk.LEFT, padx=20)
+
+        self.blink_label = ttk.Label(stats, text="Морганий: 0", font=('Segoe UI', 13, 'bold'), foreground='#27ae60')
+        self.blink_label.pack(side=tk.LEFT, padx=5)
+
+        self.time_label = ttk.Label(stats, text="Время: 0 сек", font=('Segoe UI', 11))
+        self.time_label.pack(side=tk.LEFT, padx=5)
+
+        self.freq_label = ttk.Label(stats, text="Частота: 0/мин", font=('Segoe UI', 11))
+        self.freq_label.pack(side=tk.LEFT, padx=5)
+
+        self.warning_label = ttk.Label(main, text="", font=('Segoe UI', 11, 'bold'), foreground='#c0392b')
+        self.warning_label.pack(pady=(0, 8))
+
+        self.graph_frame = ttk.LabelFrame(main, text="Частота морганий", padding="4")
+        self.graph_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+        
+        self.graph_frame.pack_propagate(False)
+        self.graph_frame.config(height=250)
+
+        self.fig = Figure(figsize=(8, 2.3), dpi=100)
+        self.ax = self.fig.add_subplot(111)
+        
+        self.ax.set_facecolor('#ffffff')
+        self.fig.patch.set_facecolor('#f8f9fa')
+
+        self.ax.set_ylim(0, 50)
+        
+        # Жестко задаем стартовые границы и целый шаг
+        self.ax.set_xlim(0, 60)
+        self.ax.xaxis.set_major_locator(MultipleLocator(10))
+
+        self.ax.axhspan(LOW_RATE, HIGH_RATE, color='#e8f8f5', alpha=1.0)
+        self.ax.axhspan(0, LOW_RATE, color='#fdedec', alpha=1.0)
+        self.ax.axhspan(HIGH_RATE, 50, color='#fdedec', alpha=1.0)
+
+        self.line, = self.ax.plot([], [], color='#2980b9', linewidth=2.5, zorder=3)
+        
+        self.ax.set_yticks([0, 10, 20, 30, 40, 50])
+        self.ax.set_yticklabels(['0', '10', '20', '30', '40', '50'], fontsize=9)
+        
+        self.ax.set_ylabel('')
+        self.ax.set_xlabel('')
+        
+        self.ax.spines['top'].set_visible(False)
+        self.ax.spines['right'].set_visible(False)
+        self.ax.spines['left'].set_color('#bdc3c7')
+        self.ax.spines['bottom'].set_color('#bdc3c7')
+        self.ax.grid(axis='y', color='#ecf0f1', linestyle='-', linewidth=1, zorder=0)
+        self.ax.grid(axis='x', color='#ecf0f1', linestyle='-', linewidth=1, zorder=0)
+        
+        self.fig.tight_layout()
+
+        self.canvas = FigureCanvasTkAgg(self.fig, master=self.graph_frame)
+        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        
+        self.canvas.mpl_connect('button_press_event', self.on_press)
+        self.canvas.mpl_connect('motion_notify_event', self.on_motion)
+        self.canvas.mpl_connect('button_release_event', self.on_release)
+
+        video = ttk.LabelFrame(main, text="Видео с камеры", padding="8")
+        video.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(0, 8))
+
+        self.video_label = ttk.Label(video, text="Нет сигнала с камеры", font=('Segoe UI', 12), foreground='#7f8c8d')
+        self.video_label.pack(fill=tk.BOTH, expand=True)
+
+    def on_press(self, event):
+        if event.button == 1 and event.inaxes == self.ax:
+            self.drag_start_x = event.xdata
+            self.xlim_start = self.ax.get_xlim()
+            self.auto_scroll = False
+
+    def on_motion(self, event):
+        if self.drag_start_x is None or event.inaxes != self.ax:
+            return
+        
+        dx = event.xdata - self.drag_start_x
+        new_xlim_0 = self.xlim_start[0] - dx
+        new_xlim_1 = self.xlim_start[1] - dx
+        
+        # Не даем уйти левее нуля
+        if new_xlim_0 < 0:
+            new_xlim_0 = 0
+            new_xlim_1 = self.xlim_start[1] - self.xlim_start[0]
+            
+        self.ax.set_xlim(new_xlim_0, new_xlim_1)
+        self.canvas.draw_idle()
+
+    def on_release(self, event):
+        self.drag_start_x = None
+
+    def load_cascades(self):
+        try:
+            self.face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+            self.eye_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_eye.xml')
+        except Exception as e:
+            print(f"Ошибка моделей: {e}")
+
+    def create_tray(self):
+        image = Image.new('RGB', (64, 64), color='black')
+        dc = ImageDraw.Draw(image)
+        dc.ellipse((16, 16, 48, 48), fill='green')
+
+        menu = (
+            item('Открыть', self.show_window, default=True),
+            item('Выход', self.quit_app)
+        )
+
+        self.tray_icon = pystray.Icon("BlinkMonitor", image, "Счетчик морганий", menu)
+        threading.Thread(target=self.tray_icon.run, daemon=True).start()
+
+    def hide_window(self):
+        self.window.withdraw()
+
+    def show_window(self):
+        self.window.after(0, self.window.deiconify)
+
+    def start(self):
+        if self.running:
+            return
+        self.cap = cv2.VideoCapture(0)
+        if not self.cap.isOpened():
+            self.cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+
+        if not self.cap.isOpened():
+            self.warning_label.config(text="Камера не найдена", foreground='#c0392b')
+            return
+
+        self.running = True
+        self.start_time = time.time()
+        self.btn_start.config(state='disabled')
+        self.btn_stop.config(state='normal')
+        self.warning_label.config(text="")
+        
+        threading.Thread(target=self.video_loop, daemon=True).start()
+
+    def stop(self):
+        self.running = False
+        if self.cap:
+            self.cap.release()
+            self.cap = None
+        self.btn_start.config(state='normal')
+        self.btn_stop.config(state='disabled')
+        self.warning_label.config(text="Камера остановлена", foreground='#7f8c8d')
+
+    def video_loop(self):
+        try:
+            while self.running and self.cap is not None and self.cap.isOpened():
+                ok, frame = self.cap.read()
+                if not ok:
+                    break
+
+                frame = cv2.flip(frame, 1)
+                frame = self.process_frame(frame)
+
+                now = time.time()
+                elapsed = int(now - self.start_time)
+                
+                while self.blink_times and now - self.blink_times[0] > 60:
+                    self.blink_times.popleft()
+
+                if elapsed > 0:
+                    recent_blinks = len(self.blink_times)
+                    time_window = min(60, elapsed)
+                    freq = (recent_blinks / time_window) * 60 if time_window > 0 else 0
+                else:
+                    freq = 0
+
+                self.window.after(0, self.update_ui, elapsed, freq)
+
+                if self.window.state() != 'withdrawn':
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    img = Image.fromarray(rgb)
+                    img.thumbnail((800, 400), Image.LANCZOS) 
+                    bg = Image.new('RGB', (800, 400), (240, 240, 240))
+                    bg.paste(img, ((800 - img.size[0]) // 2, (400 - img.size[1]) // 2))
+                    photo = ImageTk.PhotoImage(image=bg)
+                    self.window.after(0, self.update_video, photo)
+
+                time.sleep(0.01)
+        except Exception as e:
+            print(f"ОШИБКА В ПОТОКЕ: {type(e).__name__}: {e}")
+        finally:
+            if self.cap:
+                self.cap.release()
+                self.cap = None
+
+    def process_frame(self, frame):
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = self.clahe.apply(gray)
+
+        faces = self.face_cascade.detectMultiScale(gray, 1.05, 3, minSize=(80, 80))
+        eyes_found = 0
+
+        for (x, y, w, h) in faces:
+            cv2.rectangle(frame, (x, y), (x + w, y + h), (41, 128, 185), 2)
+            roi_gray = gray[y:y + int(h * 0.6), x:x + w]
+            roi_color = frame[y:y + int(h * 0.6), x:x + w]
+
+            eyes = self.eye_cascade.detectMultiScale(roi_gray, 1.05, 2, minSize=(15, 15))
+            
+            for (ex, ey, ew, eh) in eyes:
+                eye_region = roi_gray[ey:ey + eh, ex:ex + ew]
+                _, thresh = cv2.threshold(eye_region, 60, 255, cv2.THRESH_BINARY_INV) 
+                dark_pixels = cv2.countNonZero(thresh)
+                
+                if dark_pixels > (ew * eh * 0.05): 
+                    eyes_found += 1
+                    cv2.rectangle(roi_color, (ex, ey), (ex + ew, ey + eh), (39, 174, 96), 2)
+
+        if len(faces) > 0:
+            if eyes_found == 0:
+                self.closed_frames += 1
+            else:
+                self.closed_frames = 0
+
+            if self.closed_frames >= 2 and not self.blinking_now:
+                self.blinking_now = True
+            elif eyes_found > 0 and self.blinking_now:
+                self.blinking_now = False
+                self.closed_frames = 0
+                self.blinks += 1
+                self.blink_times.append(time.time())
+        else:
+            self.closed_frames = 0
+            self.blinking_now = False
+
+        cv2.rectangle(frame, (10, 10), (320, 110), (40, 40, 40), -1)
+        texts = [f"Blinks: {self.blinks}", f"Eyes: {eyes_found}"]
+        for i, text in enumerate(texts):
+            cv2.putText(frame, text, (20, 40 + i * 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 255, 200), 1)
+
+        return frame
+
+    def update_ui(self, elapsed, freq):
+        self.blink_label.config(text=f"Морганий: {self.blinks}")
+        self.time_label.config(text=f"Время: {elapsed} сек")
+        self.freq_label.config(text=f"Частота: {freq:.1f}/мин")
+
+        if len(self.plot_times) == 0 or self.plot_times[-1] != elapsed:
+            self.plot_times.append(elapsed)
+            self.plot_freqs.append(freq)
+
+        self.check_warning(elapsed, freq)
+
+    def update_graph(self):
+        if self.plot_times:
+            x_data = list(self.plot_times)
+            y_data = list(self.plot_freqs)
+            
+            self.line.set_data(x_data, y_data)
+            
+            if self.auto_scroll:
+                current_time = x_data[-1]
+                
+                if current_time <= 60:
+                    new_xlim_0 = 0
+                    new_xlim_1 = max(60, current_time)
+                else:
+                    new_xlim_0 = current_time - 60
+                    new_xlim_1 = current_time + 5
+                
+                self.ax.set_xlim(new_xlim_0, new_xlim_1)
+            
+            # Задаем целые шаги по оси X
+            xlim = self.ax.get_xlim()
+            diff = xlim[1] - xlim[0]
+            
+            if diff <= 40:
+                step = 5
+            elif diff <= 100:
+                step = 10
+            elif diff <= 300:
+                step = 30
+            elif diff <= 600:
+                step = 60
+            else:
+                step = 120
+                
+            self.ax.xaxis.set_major_locator(MultipleLocator(step))
+                
+            self.canvas.draw_idle()
+        
+        self.window.after(1000, self.update_graph)
+
+    def update_video(self, photo):
+        self.video_label.config(image=photo)
+        self.video_label.image = photo
+
+    def check_warning(self, elapsed, freq):
+        if elapsed < MIN_SECONDS_FOR_WARNING:
+            return
+
+        if LOW_RATE <= freq <= HIGH_RATE:
+            self.last_warning = ""
+            self.warning_label.config(text="Частота в норме", foreground='#27ae60')
+            return
+
+        if freq < LOW_RATE:
+            warning = f"Редкое моргание: {freq:.1f}/мин (норма {LOW_RATE}-{HIGH_RATE})"
+        else:
+            warning = f"Частое моргание: {freq:.1f}/мин (норма {LOW_RATE}-{HIGH_RATE})"
+
+        self.warning_label.config(text=warning, foreground='#c0392b')
+
+        now = time.time()
+        if warning != self.last_warning or (now - self.last_warning_time) > WARNING_COOLDOWN:
+            self.last_warning = warning
+            self.last_warning_time = now
+            self.show_custom_popup(warning)
+
+    def show_custom_popup(self, text):
+        if self.active_popup is not None:
+            try:
+                self.active_popup.destroy()
+            except:
+                pass
+            
+        popup = tk.Toplevel(self.window)
+        self.active_popup = popup
+        popup.overrideredirect(True)
+        popup.attributes('-topmost', True)
+        popup.configure(bg='#c0392b')
+        
+        sw = popup.winfo_screenwidth()
+        sh = popup.winfo_screenheight()
+        w, h = 400, 120
+        x = sw - w - 20
+        y = sh - h - 60
+        popup.geometry(f"{w}x{h}+{x}+{y}")
+        
+        tk.Label(popup, text="ВНИМАНИЕ", font=('Segoe UI', 12, 'bold'), bg='#c0392b', fg='white').pack(pady=(12, 0))
+        tk.Label(popup, text=text, font=('Segoe UI', 10), bg='#c0392b', fg='white', wraplength=360).pack(pady=5)
+        
+        popup.after(8000, self.close_popup)
+
+    def close_popup(self):
+        if self.active_popup is not None:
+            try:
+                self.active_popup.destroy()
+            except:
+                pass
+            self.active_popup = None
+
+    def reset(self):
+        self.blinks = 0
+        self.start_time = time.time()
+        self.closed_frames = 0
+        self.blinking_now = False
+        self.last_warning = ""
+        self.blink_times.clear()
+        self.plot_times.clear()
+        self.plot_freqs.clear()
+        self.warning_label.config(text="")
+        self.line.set_data([], [])
+        self.auto_scroll = True
+        
+        self.ax.set_xlim(0, 60)
+        self.canvas.draw_idle()
+
+    def quit_app(self):
+        self.running = False
+        if self.cap:
+            self.cap.release()
+        if self.tray_icon:
+            self.tray_icon.stop()
+        self.window.after(0, self.window.destroy)
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = BlinkApp(root)
+    root.mainloop()
